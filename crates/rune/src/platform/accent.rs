@@ -53,28 +53,55 @@ impl Default for SystemAccent {
 
 /// The user's accent and focus ring colours. On macOS, the accent picked in System Settings
 /// (`NSColor.controlAccentColor` and `keyboardFocusIndicatorColor`), read on the main thread
-/// and kept up to date while a window is open; elsewhere [`SystemAccent::DEFAULT`].
+/// and kept up to date while a window is open; on iOS, the active view's UIKit `tintColor`
+/// resolved for light and dark appearances; elsewhere [`SystemAccent::DEFAULT`].
 pub fn system_accent() -> SystemAccent {
     #[cfg(target_os = "macos")]
     return mac::current();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    return ios::current();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     SystemAccent::DEFAULT
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn set_ios_accent(accent: SystemAccent) {
+    ios::set_current(accent);
+}
+
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::SystemAccent;
+    use std::sync::Mutex;
+
+    static CURRENT: Mutex<Option<SystemAccent>> = Mutex::new(None);
+
+    pub(super) fn current() -> SystemAccent {
+        let guard = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unwrap_or(SystemAccent::DEFAULT)
+    }
+
+    pub(super) fn set_current(accent: SystemAccent) {
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(accent);
+    }
 }
 
 /// Starts following accent changes (`NSSystemColorsDidChangeNotification`), once per process:
 /// each change rereads the colours and asks every window to redraw, which hands them to its
 /// runtime. Main thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn watch() {
     #[cfg(target_os = "macos")]
     mac::watch();
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod mac {
     use super::SystemAccent;
     use crate::Color;
-    use objc2::{class, msg_send, msg_send_id, rc::Retained, runtime::{AnyObject, Bool, Sel}, sel};
-    use objc2_foundation::{MainThreadMarker, NSString};
+    use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::{AnyObject, Bool, Sel}, sel};
+    use objc2_foundation::NSString;
     use std::{cell::Cell, rc::Rc, sync::Mutex};
 
     static CURRENT: Mutex<Option<SystemAccent>> = Mutex::new(None);
@@ -153,9 +180,9 @@ mod mac {
         });
         // SAFETY: main thread; the observer lives for the process, so its token is leaked.
         unsafe {
-            let center: Retained<AnyObject> = msg_send_id![class!(NSNotificationCenter), defaultCenter];
+            let center: Retained<AnyObject> = msg_send![class!(NSNotificationCenter), defaultCenter];
             let name = NSString::from_str("NSSystemColorsDidChangeNotification");
-            let token: Option<Retained<AnyObject>> = msg_send_id![&*center, addObserverForName: &*name,
+            let token: Option<Retained<AnyObject>> = msg_send![&*center, addObserverForName: &*name,
                 object: std::ptr::null::<AnyObject>(), queue: std::ptr::null::<AnyObject>(), usingBlock: &*block];
             std::mem::forget(token);
         }

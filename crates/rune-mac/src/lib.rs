@@ -5,15 +5,19 @@
 //! stops), `saved_size` returns `None`, `is_full_screen` returns false, and `toggle_full_screen`,
 //! `launch` and `busy` do nothing. `notify` is `rune-notify`, which also posts on Windows.
 
-pub use rune_notify as notify;
 mod quiet;
+
 pub use quiet::launch;
+pub use rune_notify as notify;
 
 /// Has AppKit save the app's window frame under `name` and put the next launch's window in the
 /// same place, so a rebuild's new window lands exactly over the old one. Call it every frame
 /// (from `poll`) until it returns true: the window doesn't exist during `setup`.
+#[allow(unsafe_code)]
 pub fn remember_frame(name: &str) -> bool {
     #[cfg(target_os = "macos")]
+    // SAFETY: AppKit calls on the main thread (`poll`); `name` is NUL-terminated UTF-8 and every
+    // `objectAtIndex:` index is `< count`.
     unsafe {
         use objc2::{class, msg_send, runtime::AnyObject};
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -36,8 +40,11 @@ pub fn remember_frame(name: &str) -> bool {
 
 /// The key window, else the main window; null with neither.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 unsafe fn key_window() -> *mut objc2::runtime::AnyObject {
     use objc2::{class, msg_send, runtime::AnyObject};
+    // SAFETY: called on the AppKit main thread; `sharedApplication`, `keyWindow`, and `mainWindow`
+    // are standard AppKit selectors returning an `NSWindow *` or null.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let w: *mut AnyObject = msg_send![app, keyWindow];
@@ -47,8 +54,11 @@ unsafe fn key_window() -> *mut objc2::runtime::AnyObject {
 
 /// Takes the app's key window into macOS full screen, or back out (the green button's
 /// ⌃⌘F). Headless, with no window, it does nothing.
+#[allow(unsafe_code)]
 pub fn toggle_full_screen() {
     #[cfg(target_os = "macos")]
+    // SAFETY: AppKit main-thread call; `toggleFullScreen:` is only sent to a non-null `NSWindow *`
+    // from `key_window()`, with a null sender.
     unsafe {
         use objc2::{msg_send, runtime::AnyObject};
         let w = key_window();
@@ -59,8 +69,11 @@ pub fn toggle_full_screen() {
 }
 
 /// Whether the app's key window is in macOS full screen.
+#[allow(unsafe_code)]
 pub fn is_full_screen() -> bool {
     #[cfg(target_os = "macos")]
+    // SAFETY: AppKit main-thread call; `styleMask` is only sent to a non-null `NSWindow *` from
+    // `key_window()`.
     unsafe {
         use objc2::msg_send;
         let w = key_window();
@@ -75,8 +88,11 @@ pub fn is_full_screen() -> bool {
 
 /// The size `remember_frame(name)` saved, in points, to open the window at. Applying the saved
 /// frame after the first layout resizes it, and the layout animates to the new size at launch.
+#[allow(unsafe_code)]
 pub fn saved_size(name: &str) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
+    // SAFETY: `key` is NUL-terminated UTF-8; `NSUserDefaults` is thread-safe, `value` is checked
+    // non-null, and `UTF8String` returns a NUL-terminated C string alive for `value`.
     unsafe {
         use objc2::{class, msg_send, runtime::AnyObject};
         let key = std::ffi::CString::new(format!("NSWindow Frame {name}")).ok()?;
@@ -119,10 +135,10 @@ pub fn busy(on: bool) {
         let dir = std::path::PathBuf::from(home).join("Library/Caches/mac-app/busy");
         let path = dir.join(std::process::id().to_string());
         if on {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(path, "");
+            std::fs::create_dir_all(&dir).ok();
+            std::fs::write(path, "").ok();
         } else {
-            let _ = std::fs::remove_file(path);
+            std::fs::remove_file(path).ok();
         }
     }
 }

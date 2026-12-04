@@ -128,8 +128,8 @@ impl Look {
                 code_block_bg: c.layer_02,
                 quote_bar: c.border_strong,
                 marker: Some(c.text_muted),
-                colors: crate::text_input::mark_colors(k).0,
-                highlights: crate::text_input::mark_colors(k).1,
+                colors: crate::controls::text_input::mark_colors(k).0,
+                highlights: crate::controls::text_input::mark_colors(k).1,
             },
         }
     }

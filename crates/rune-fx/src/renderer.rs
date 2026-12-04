@@ -72,7 +72,43 @@ struct BlurPyramid {
 }
 
 const BLUR_MIPS: u32 = 6;
-const BLUR_SLOTS: usize = 64;
+/// Bounded per-frame uniform pool for backdrop blur crossfade weights: slot `0` holds constant
+/// `1.0f32` permanently, and slots `1..BLUR_SLOTS` hold up to 255 distinct fractional weights
+/// (64 KiB total at 256 B dynamic uniform alignment).
+pub(crate) const BLUR_SLOTS: usize = 256;
+
+/// Resolve the dynamic uniform slot for a blur pyramid's crossfade weight `frac`.
+/// Slot `0` permanently holds `1.0f32`; slots `1..BLUR_SLOTS` hold distinct fractional weights
+/// for the current frame. Returns `Some((slot, needs_upload))`, or `None` once the bounded pool
+/// is full.
+pub(crate) fn alloc_blur_weight(weights: &mut Vec<u32>, frac: f32) -> Option<(usize, bool)> {
+    let bits = if frac == 0.0 { 0.0f32.to_bits() } else { frac.to_bits() };
+    if bits == 1.0f32.to_bits() {
+        return Some((0, false));
+    }
+    if let Some(at) = weights.iter().position(|&b| b == bits) {
+        return Some((at + 1, false));
+    }
+    let slot = weights.len() + 1;
+    if slot >= BLUR_SLOTS {
+        return None;
+    }
+    weights.push(bits);
+    Some((slot, true))
+}
+
+/// The load op for blur pyramid attachment `attachment` (bit 0.. down mips, 16.. up mips):
+/// cleared at its first pass of a frame, so a tiled GPU never reads back a stale level, and
+/// loaded after, so a frame that blurs several layers before drawing them keeps the regions
+/// earlier ones wrote. Each pass is scissored to its layer, and reads only that region.
+pub(crate) fn blur_load(cleared: &mut u32, attachment: u32) -> wgpu::LoadOp<wgpu::Color> {
+    let bit = 1 << attachment;
+    if *cleared & bit != 0 {
+        return wgpu::LoadOp::Load;
+    }
+    *cleared |= bit;
+    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+}
 
 /// Group 1's resources: backdrop, source and blurred backdrop views, and the backdrop encoding.
 pub(crate) type Fx1Key = ([wgpu::TextureView; 3], usize);
@@ -158,10 +194,8 @@ pub struct FxRenderer {
     backdrop_encoding: [wgpu::Buffer; 4],
     bg0: Option<wgpu::BindGroup>,
     globals: wgpu::Buffer,
-    insts: wgpu::Buffer,
-    inst_cap: usize,
-    xforms: wgpu::Buffer,
-    xform_cap: usize,
+    insts: rune_staging::GrowBuffer,
+    xforms: rune_staging::GrowBuffer,
     sampler: wgpu::Sampler,
     dummy: wgpu::TextureView,
     binds: BindSet<Fx1Key>,
@@ -173,23 +207,58 @@ pub struct FxRenderer {
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
     mip_bgl: wgpu::BindGroupLayout,
+    /// Made by a frame with a frosted layer, freed by the next frame without one.
     blur: Option<BlurPyramid>,
+    /// Pyramid attachments already cleared this frame (`blur_load`).
+    blur_cleared: u32,
     /// The backdrop blur's down and up passes, built by the first frame with a frosted layer.
     blur_passes: Passes<2>,
     blur_bgl: wgpu::BindGroupLayout,
     blur_uniforms: wgpu::Buffer,
-    blur_slot: usize,
+    /// Fractional crossfade weights uploaded to slots `1..=len` this frame (bounded by `BLUR_SLOTS - 1`).
+    blur_weights: Vec<u32>,
     viewport: [u32; 2],
     opts: FxOptions,
     sims: Option<crate::sim::Sims>,
     /// Upload staging, made by the first `prepare`, and the globals it last wrote.
-    staging: Option<(rune_staging::Staging, [f32; 4])>,
+    staging: Option<(rune_staging::Staging, Globals)>,
+    /// Packed explicit scroll-fade stops (`rune::Runtime::fade_stops`) uploaded into `backdrop_encoding.zw`.
+    fade_stops: [f32; 2],
+    uploaded_fade_stops: [f32; 2],
 }
 
 const INST_SIZE: usize = std::mem::size_of::<InstRaw>();
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct Globals {
+    pub viewport: [f32; 2],
+    pub dither: f32,
+    pub srgb: f32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Globals>() == 16);
+    assert!(std::mem::offset_of!(Globals, viewport) == 0);
+    assert!(std::mem::offset_of!(Globals, dither) == 8);
+    assert!(std::mem::offset_of!(Globals, srgb) == 12);
+};
+
 impl FxRenderer {
+    /// Whether rune-fx can draw on this adapter and device. Effects read storage buffers in vertex
+    /// and fragment shaders, which WebGL2 and some downlevel adapters lack; skip effects when this
+    /// is an error instead of calling `new`.
+    pub fn supported(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Result<(), FxUnsupported> {
+        fx_support(&adapter.get_downlevel_capabilities(), &device.limits())
+    }
+
+    /// Panics if the device allows fewer storage buffers per shader stage than rune-fx binds (as on
+    /// WebGL2). Check `FxRenderer::supported` first on devices that may lack them.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, opts: FxOptions) -> FxRenderer {
+        let allowed = device.limits().max_storage_buffers_per_shader_stage;
+        if allowed < crate::support::FRAGMENT_STORAGE_BUFFERS {
+            panic!("{}", FxUnsupported::StorageBuffers { needed: crate::support::FRAGMENT_STORAGE_BUFFERS, allowed });
+        }
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let fr = wgpu::ShaderStages::FRAGMENT;
@@ -238,13 +307,13 @@ impl FxRenderer {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fx backdrop encoding"),
                 contents: bytemuck::cast_slice(&[encoded, present, 0.0, 0.0]),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         });
         let pipes = Pipes::new(device, layout, format);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fx globals"),
-            size: 16,
+            size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -303,11 +372,15 @@ impl FxRenderer {
             label: Some("fx blur params"),
             size: (BLUR_SLOTS * 256) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+            mapped_at_creation: true,
         });
+        // Slot 0 permanently holds 1.0f32 for every pass that does not crossfade levels.
+        if let Ok(mut range) = blur_uniforms.slice(..16).get_mapped_range_mut() {
+            range.copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 0.0]));
+        }
+        blur_uniforms.unmap();
 
-        let inst_cap = 64;
-        let xform_cap = 4096;
+        let storage_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         FxRenderer {
             pipes,
             format,
@@ -317,10 +390,8 @@ impl FxRenderer {
             backdrop_encoding,
             bg0: None,
             globals,
-            insts: Self::buffer(device, "fx insts", inst_cap * INST_SIZE),
-            inst_cap,
-            xforms: Self::buffer(device, "fx xforms", xform_cap * 16),
-            xform_cap,
+            insts: rune_staging::GrowBuffer::new(device, "fx insts", storage_usage, INST_SIZE, 64, 256),
+            xforms: rune_staging::GrowBuffer::new(device, "fx xforms", storage_usage, 16, 4096, 256),
             sampler,
             dummy,
             binds: BindSet::new(),
@@ -331,14 +402,17 @@ impl FxRenderer {
             mip,
             mip_bgl,
             blur: None,
+            blur_cleared: 0,
             blur_passes,
             blur_bgl,
             blur_uniforms,
-            blur_slot: 0,
+            blur_weights: Vec::new(),
             viewport: [0, 0],
             opts,
             sims: None,
             staging: None,
+            fade_stops: [0.0; 2],
+            uploaded_fade_stops: [0.0; 2],
         }
     }
 
@@ -358,6 +432,18 @@ impl FxRenderer {
         self.blur_passes.get();
     }
 
+    /// Whether the backdrop blur pyramid is allocated. For tests.
+    #[doc(hidden)]
+    pub fn has_blur_pyramid(&self) -> bool {
+        self.blur.is_some()
+    }
+
+    /// The upload staging's counters; `None` before the first `prepare`. For tests.
+    #[doc(hidden)]
+    pub fn upload_stats(&self) -> Option<rune_staging::Stats> {
+        self.staging.as_ref().map(|(s, _)| s.stats())
+    }
+
     /// How many effect pipelines are built so far, across formats. For tests.
     #[doc(hidden)]
     pub fn built_pipelines(&self) -> usize {
@@ -373,18 +459,17 @@ impl FxRenderer {
         self.srgb = Some(on);
     }
 
+    /// Match the frame's explicit scroll-fade stop curve (`rune::Frame::fade_stops` /
+    /// `rune::render::EffectSite::fade_stops`) so effect slots inside a stops-faded scroller
+    /// fade along the same piecewise-linear curve as surrounding content. Takes effect at the next
+    /// `prepare`.
+    pub fn set_fade_stops(&mut self, stops: [f32; 2]) {
+        self.fade_stops = stops;
+    }
+
     fn set_format(&mut self, format: wgpu::TextureFormat) {
         self.pipes.add(format);
         self.format = format;
-    }
-
-    fn buffer(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: size.max(256) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     /// Simulate fire and smoke (styles `Top` and `Heat`) as small fluid grids instead of noise.
@@ -474,36 +559,36 @@ impl FxRenderer {
     /// Call it after copying the backdrop for layer `layer` (for instance from the `EffectPhase::Backdrop`
     /// callback of `Renderer::draw_with_backdrop` / `Renderer::encode_layers_with_backdrop` with
     /// `EffectSite::backdrop`) and before drawing that layer, outside any render pass. Returns
-    /// false (after still binding `backdrop` when the layer reads it) for non-frosted layers; a
-    /// frosted lens drawn without it falls back to a small in-shader blur.
+    /// false (after still binding `backdrop` when the layer reads it) for non-frosted layers,
+    /// viewports too small to form a pyramid, or once a frame exceeds 255 distinct fractional blur
+    /// weights (same-weight and exact-mip layers share slots); a frosted lens drawn without it
+    /// falls back to a small in-shader blur.
     pub fn blur_backdrop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, backdrop: &wgpu::TextureView, layer: usize) -> bool {
         let staging = self.staging(device, queue);
         self.set_layer_backdrop(device, backdrop, layer);
         let Some(Some(p)) = self.prepared.get(layer) else { return false };
         let (Some(pyr), true) = (self.blur.as_ref(), p.blur_px > 0.0) else { return false };
         let mips = pyr.down.len();
-        if mips < 2 || self.blur_slot + mips > BLUR_SLOTS {
+        if mips < 2 {
             return false;
         }
         // Pyramid level (half-res mip) whose blur matches the sigma; the fraction crossfades levels.
         let level = (p.blur_px / 2.0).max(1.0).log2().clamp(0.0, (mips - 1) as f32);
         let n = (level.ceil() as usize).clamp(1, mips - 1);
         let frac = (level - (n - 1) as f32).clamp(0.0, 1.0);
+        let Some((frac_slot, upload)) = alloc_blur_weight(&mut self.blur_weights, frac) else {
+            return false;
+        };
+        if upload {
+            staging.write_buffer(&self.blur_uniforms, (frac_slot * 256) as u64, bytemuck::cast_slice(&[frac, 0.0f32, 0.0, 0.0]));
+        }
         let margin = p.blur_px * 3.0 + 8.0;
         let [vw, vh] = self.viewport;
         let region = [(p.bounds[0] - margin).max(0.0), (p.bounds[1] - margin).max(0.0), (p.bounds[2] + margin).min(vw as f32), (p.bounds[3] + margin).min(vh as f32)];
-        let base = self.blur_slot;
-        self.blur_slot += mips;
-        let mut params = [0u8; BLUR_MIPS as usize * 256];
-        for k in 0..mips {
-            let w: f32 = if k + 1 == n { frac } else { 1.0 };
-            params[k * 256..k * 256 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        staging.write_buffer(&self.blur_uniforms, (base * 256) as u64, &params[..mips * 256]);
         // Tell the lens shader the pyramid is ready (xf.x), and how much of it to use (xf.y).
         let xf = [1.0f32, (p.blur_px / 3.0).min(1.0), 0.0, 0.0];
         let off = p.instance as usize * INST_SIZE + std::mem::offset_of!(InstRaw, xf);
-        staging.write_buffer(&self.insts, off as u64, bytemuck::cast_slice(&xf));
+        staging.write_buffer(self.insts.buffer(), off as u64, bytemuck::cast_slice(&xf));
         staging.flush(encoder);
         let scissor = |m: usize| {
             let k = (2u32 << m) as f32;
@@ -519,14 +604,16 @@ impl FxRenderer {
             (backdrop.clone(), blur_bind(device, &self.blur_bgl, backdrop, &self.dummy, &self.sampler, &self.blur_uniforms))
         });
         let first = self.blur_binds.get(first);
-        let mut run = |pipe: &wgpu::RenderPipeline, dst: &wgpu::TextureView, bg: &wgpu::BindGroup, slot: usize, m: usize| {
+        let cleared = &mut self.blur_cleared;
+        let mut run = |pipe: &wgpu::RenderPipeline, dst: &wgpu::TextureView, bg: &wgpu::BindGroup, slot: usize, m: usize, attachment: u32| {
+            let load = blur_load(cleared, attachment);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fx blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: dst,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -542,12 +629,13 @@ impl FxRenderer {
         let [blur_down, blur_up] = self.blur_passes.get();
         for m in 0..=n {
             let bg = if m == 0 { first } else { &pyr.down_binds[m - 1] };
-            run(blur_down, &pyr.down[m], bg, base + m, m);
+            run(blur_down, &pyr.down[m], bg, 0, m, m as u32);
         }
         for m in (0..n).rev() {
             let (from_down, from_up) = &pyr.up_binds[m];
             let bg = if m + 1 == n { from_down } else { from_up.as_ref().unwrap() };
-            run(blur_up, &pyr.up[m], bg, base + m, m);
+            let slot = if m + 1 == n { frac_slot } else { 0 };
+            run(blur_up, &pyr.up[m], bg, slot, m, 16 + m as u32);
         }
         true
     }

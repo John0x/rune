@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
-usage="usage: web-build.sh PACKAGE [--example NAME] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
 package=${1:?$usage}
 shift
 example=
@@ -11,9 +11,14 @@ dev=false
 watch=false
 html=true
 names=false
+# Cargo feature flags for the app's build, as cargo takes them: an app turns off for the web what
+# a browser can't do.
+features=()
 while (($#)); do
     case "$1" in
         --example) example=${2:?--example needs a name}; shift 2 ;;
+        --features) features+=(--features "${2:?--features needs a list}"); shift 2 ;;
+        --no-default-features) features+=(--no-default-features); shift ;;
         --out) out=${2:?--out needs a directory}; shift 2 ;;
         --opt) opt=true; shift ;;
         --dev) dev=true; shift ;;
@@ -31,19 +36,6 @@ cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
 # rustc it runs too: build scripts compile outside the repo, where rust-toolchain.toml can't reach.
 if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>/dev/null); then
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
-fi
-# C and C++ dependencies (rune-luau's Luau) build for the web with WASI SDK's clang against WASI
-# libc, using WebAssembly exception handling. Set WASI_SDK_PATH to an unpacked WASI SDK 33 or
-# newer; rune-luau's build script links the SDK's libc and C++ runtime from it.
-if [[ -n ${WASI_SDK_PATH:-} ]]; then
-    exe=
-    [[ -f $WASI_SDK_PATH/bin/clang.exe ]] && exe=.exe
-    export CC_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang$exe" \
-        CXX_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang++$exe" \
-        AR_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/llvm-ar$exe" \
-        CXXSTDLIB_wasm32_unknown_unknown=c++ \
-        CFLAGS_wasm32_unknown_unknown=--target=wasm32-wasip1 \
-        LUAU_CXXFLAGS="--target=wasm32-wasip1 -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false"
 fi
 meta=$("$cargo" metadata --format-version 1 --no-deps)
 selection=$(python3 -c '
@@ -124,7 +116,6 @@ $reload
 <script type="module">
 $import
 try {
-    if (!navigator.gpu) throw new Error('WebGPU requires a supported browser and HTTPS.');
     $load
     document.querySelector('#status').remove();
 } catch (error) {
@@ -136,9 +127,116 @@ try {
 HTML
 }
 
+# Rune's default fonts embed Inter cut to Latin, Greek and Cyrillic text and fetch the full faces from beside
+# app.js once the first frame is up. Locate them in the build's dep-info first (normalizing Windows backslashes
+# and Make-escaped spaces); Cargo omits non-path (git/registry) crates from dep-info, so fall back to following
+# the package's resolved dependencies in cargo metadata when dep-info has no match.
+copy_inter_faces() {
+    local dep=$1 dest=$2 cut= dir= has_dep=0 need_meta=1 full_meta= face=
+    local faces=(Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf)
+    if [[ -f $dep ]]; then
+        has_dep=1
+        cut=$(awk '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)assets\/web\/first\/Inter-Regular\.ttf$/) {
+                        print a[i]
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        cut=${cut%$'\r'}
+        if [[ -n $cut ]]; then
+            dir=${cut%/first/Inter-Regular.ttf}
+        fi
+    fi
+    if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        # Dep-info already covers every path dependency. Only fall back to `cargo metadata` when
+        # the lockfile contains a non-path (git/registry) `rune` crate; otherwise `cargo metadata`
+        # tries to resolve unrelated workspace members whose crates were never fetched.
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune Inter faces: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune Inter faces: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune Inter faces: package {pkg_name!r} missing from resolve graph")
+seen, todo, runes = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune":
+        runes.append((pkgs[cur], node))
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+embedded = [p for p, n in runes if "embedded-fonts" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+if not embedded:
+    sys.exit(0)
+dirs = set()
+for p in embedded:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add((parts[0] + "/assets/web") if len(parts) == 2 else "assets/web")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune Inter faces: multiple rune packages with embedded-fonts found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -n $dir ]]; then
+        if [[ $dir != /* && $dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$dir" ]]; then
+            dir="$root/$dir"
+        fi
+        for face in "${faces[@]}"; do
+            if [[ ! -f "$dir/$face" ]]; then
+                echo "missing Rune full Inter face: $dir/$face" >&2
+                return 1
+            fi
+            cp "$dir/$face" "$dest/"
+        done
+    fi
+}
+
 build_once() {
     local start=$SECONDS
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" "${args[@]}" || return 1
+    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
@@ -156,15 +254,11 @@ build_once() {
     if $opt; then
         local keep=()
         $names && keep=(-g)
-        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-exception-handling \
+        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
             "$next/app_bg.wasm" -o "$next/app_bg.opt.wasm" || return 1
         mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
     fi
-    # Rune's default fonts embed Inter cut to Latin, Greek and Cyrillic text and fetch the full faces from beside
-    # app.js once the first frame is up: copy those of the Rune this build embedded the cut from.
-    local cut
-    cut=$(tr ' ' '\n' < "${artifact%.wasm}.d" 2>/dev/null | grep -m1 '/assets/web/first/Inter-Regular\.ttf$' || true)
-    if [[ -n $cut ]]; then cp "${cut%/first/*}"/Inter-*.ttf "$next/"; fi
+    copy_inter_faces "${artifact%.wasm}.d" "$next" || return 1
     local entry
     for entry in "$next"/*; do
         if [[ -d $entry ]]; then
@@ -186,10 +280,15 @@ build_once() {
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
     let last;
-    setInterval(async () => {
+    const timer = setInterval(async () => {
         try {
             const stamp = await (await fetch(url, { cache: 'no-store' })).text();
-            if (last !== undefined && stamp !== last) location.reload();
+            if (last !== undefined && stamp !== last) {
+                clearInterval(timer);
+                try { window.__runeDevSave?.(); } catch {}
+                location.reload();
+                return;
+            }
             last = stamp;
         } catch {}
     }, 500);

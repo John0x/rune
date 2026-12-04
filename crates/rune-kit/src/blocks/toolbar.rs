@@ -275,7 +275,7 @@ fn color_menu<S: 'static>(k: &Kit, wire: &Wire<S>, edit: &TextEdit, open: bool, 
     let marks = edit.active_marks();
     let current = |f: fn(&Mark) -> Option<u8>| marks.iter().find_map(f);
     let (color, background) = (current(|m| color_of(m, false)), current(|m| color_of(m, true)));
-    let (colors, _) = crate::text_input::mark_colors(k);
+    let (colors, _) = crate::controls::text_input::mark_colors(k);
     let ink = color.and_then(|n| colors.get(usize::from(n)).copied()).unwrap_or(k.c.text_base);
     let toggle = wire.clone();
     let trigger = button(k, "color", rich("A", vec![Span::new(0, 1).underline(ink)]).color(ink), false)
@@ -299,7 +299,7 @@ fn color_menu<S: 'static>(k: &Kit, wire: &Wire<S>, edit: &TextEdit, open: bool, 
 /// The number of `mark` when it's a color (`background`: a highlight).
 pub(super) fn color_of(mark: &Mark, background: bool) -> Option<u8> {
     match (mark, background) {
-        (Mark::Color(n), false) | (Mark::Highlight(n), true) => Some(*n),
+        (Mark::PaletteColor(n), false) | (Mark::Highlight(n), true) => Some(*n),
         _ => None,
     }
 }
@@ -317,7 +317,7 @@ pub(super) fn color_items<S: 'static>(
     color: Option<u8>,
     background: Option<u8>,
 ) -> Vec<ColorItem> {
-    let (colors, highlights) = crate::text_input::mark_colors(k);
+    let (colors, highlights) = crate::controls::text_input::mark_colors(k);
     let mut items = Vec::new();
     for bg in [false, true] {
         items.push(ColorItem::Label(if bg { "Background" } else { "Color" }));
@@ -331,7 +331,7 @@ pub(super) fn color_items<S: 'static>(
                 Some(n) => swatch.child(text("A").color(colors[usize::from(n)])),
                 None => swatch.child(text("A").color(k.c.text_base)),
             };
-            let mark = if bg { Mark::Highlight(n.unwrap_or(0)) } else { Mark::Color(n.unwrap_or(0)) };
+            let mark = if bg { Mark::Highlight(n.unwrap_or(0)) } else { Mark::PaletteColor(n.unwrap_or(0)) };
             let wire = wire.clone();
             items.push(ColorItem::Item(Box::new(
                 MenuItem::new(label).lead(swatch).checked(current == n).on_select_tx(move |s: &mut S, tx| {

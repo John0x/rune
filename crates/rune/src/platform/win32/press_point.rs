@@ -5,6 +5,8 @@
 //! tracking ends the pointer between the move and the press, and the system cursor is
 //! elsewhere, or unreadable on a desktop no one sees. The message's own point is the truth.
 
+#![allow(unsafe_code)]
+
 use std::cell::Cell;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -51,3 +53,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     // SAFETY: forwards to the next window procedure.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
+
+#[cfg(test)]
+#[path = "press_point_tests.rs"]
+mod tests;

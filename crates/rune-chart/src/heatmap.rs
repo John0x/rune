@@ -4,7 +4,7 @@
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, El, Gradient, LineCap, Shape, col, el, row};
+use rune::{Color, El, LineCap, Shape, ShapeGradient, col, el, row};
 
 use crate::TooltipRow;
 use crate::data::Grid;
@@ -317,7 +317,7 @@ fn color_legend(style: &ChartStyle, ramp: &Ramp, (lo, hi): (f64, f64), format: &
     for k in 0..pieces {
         let (a, b) = (k as f32 / pieces as f32, (k + 1) as f32 / pieces as f32);
         let (x0, x1) = (a * BAR[0], b * BAR[0]);
-        let gradient = Gradient::horizontal(x0, ramp.at(a), x1, ramp.at(b));
+        let gradient = ShapeGradient::linear([x0, 0.0], [x1, 0.0], [(0.0, ramp.at(a)), (1.0, ramp.at(b))]);
         shape = shape.fill_gradient(vec![[x0, 0.0], [x1, 0.0], [x1, BAR[1]], [x0, BAR[1]]], gradient);
     }
     let bar = rune::canvas(shape).key("bar").size(BAR[0], BAR[1]).clip_rounded(BAR[1] / 2.0);

@@ -3,12 +3,16 @@
 //! lights the whole window with rune-light when a gag needs the lights, and resolves once with
 //! dither. With nothing burning it draws the plain UI and asks for no frames.
 
+#[cfg(test)]
+#[path = "gfx_tests.rs"]
+mod tests;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use rune::compose::{Compositor, Frame, is_glyph};
-use rune::render::{Instance, KIND_RECT};
+use rune::compose::{Compositor, DeviceKey, Frame, is_glyph};
+use rune::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT};
 use rune_fx::{Fx, FxFrame, FxLayer, FxOptions, FxRenderer, Rect, Shape};
 use rune_light::{Light, LightRenderer, Prim, Scene as LightScene};
 
@@ -206,6 +210,7 @@ impl Timer {
 }
 
 struct Res {
+    device_key: DeviceKey,
     size: (u32, u32),
     format: wgpu::TextureFormat,
     scene: Tex,
@@ -225,7 +230,7 @@ struct Res {
 }
 
 impl Res {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), format: wgpu::TextureFormat, ui: &mut rune::render::Renderer) -> Res {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, device_key: DeviceKey, size: (u32, u32), format: wgpu::TextureFormat, ui: &mut rune::render::Renderer) -> Res {
         use wgpu::TextureUsages as U;
         ui.add_format(device, HDR);
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
@@ -257,6 +262,7 @@ impl Res {
         let resolve_bg = bind(&resolve, &scene.view);
         let blit_bg = bind(&blit, &lit.view);
         Res {
+            device_key,
             size,
             format,
             light: None,
@@ -313,6 +319,15 @@ pub struct Gfx {
     max_layers: usize,
 }
 
+/// Applies flattened `KIND_LAYER` opacity to `ins` without corrupting non-colour `border` payloads
+/// (Windfoil outline glyphs store their GPU outline record metadata in `border`, wrapped images
+/// store their placed rect in `border`, and layer headers store rotation/pivot in `border`).
+fn apply_opacity(ins: &Instance, opacity: f32) -> Instance {
+    let mut out = *ins;
+    out.scale_opacity(opacity);
+    out
+}
+
 /// How a marked rect stands on the UI plane (device px).
 fn prim(ins: &Instance, material: u8, s: f32) -> Option<Prim> {
     if ins.fill[3] < 0.02 {
@@ -337,6 +352,10 @@ impl Compositor<Cursed> for Gfx {
         self.animating || self.view_pending
     }
 
+    fn release_gpu(&mut self) {
+        self.res = None;
+    }
+
     fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
         let (sum, n) = self.total_gpu;
         let gpu = if n > 0 { format!("gpu frame mean {:.3} ms over {n} timed frames", sum / n as f64) } else { "no GPU timestamps".to_owned() };
@@ -344,11 +363,13 @@ impl Compositor<Cursed> for Gfx {
     }
 
     fn render(&mut self, f: &mut Frame<'_, Cursed>) {
-        if self.res.as_ref().is_none_or(|r| r.size != f.size || r.format != f.format) {
-            self.res = Some(Res::new(f.device, f.queue, f.size, f.format, f.ui));
+        let device_key = f.device_key();
+        if self.res.as_ref().is_none_or(|r| r.device_key != device_key || r.size != f.size || r.format != f.format) {
+            self.res = None;
+            self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui));
         }
         self.view_pending = false;
-        let _ = f.device.poll(wgpu::PollType::Poll);
+        f.device.poll(wgpu::PollType::Poll).ok();
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
@@ -422,7 +443,26 @@ impl Compositor<Cursed> for Gfx {
         let mut prims: Vec<Prim> = Vec::new();
         let mut first: HashMap<u16, usize> = HashMap::new();
         let mut last: HashMap<u16, usize> = HashMap::new();
+        // This demo owns a different effect graph: it splits glyphs from their backgrounds
+        // and inserts effects between individual nodes. Preserve its existing flattened
+        // opacity semantics until that graph can composite an entire scope after lighting.
+        // Ordinary Rune compositors instead preserve scopes and call encode_layers (or paint
+        // into `El::effect` slots with `Renderer::draw_with`).
+        let mut opacity = 1.0f32;
+        let mut opacity_stack = Vec::new();
         for (i, ins) in inst.iter().enumerate() {
+            if ins.params[1] == KIND_LAYER {
+                opacity_stack.push(opacity);
+                let layer_opacity = if ins.fill[3].is_finite() { ins.fill[3].clamp(0.0, 1.0) } else { 1.0 };
+                opacity *= layer_opacity;
+                continue;
+            }
+            if ins.params[1] == KIND_LAYER_END {
+                opacity = opacity_stack.pop().unwrap_or(1.0);
+                continue;
+            }
+            let flattened = apply_opacity(ins, opacity);
+            let ins = &flattened;
             let m = marks.get(i).copied().unwrap_or(0);
             let nd = mark_node(m);
             if nd == node::CURSOR {
@@ -488,7 +528,11 @@ impl Compositor<Cursed> for Gfx {
         let clear = rt.clear_color();
         let ranges = f.ui.prepare_lists(f.device, f.queue, &mut rt.text.atlas, &[&main, &base, &text, &nodel, &top], f.size);
         let sources = [&res.node.view];
-        res.fx.prepare(f.device, f.queue, &FxFrame { viewport: [w, h], scale, layers: &layers, backdrop: Some(&res.backdrop.view), sources: &sources });
+        res.fx.prepare_with_encoder(
+            f.device, f.queue, &mut *f.encoder,
+            &FxFrame { viewport: [w, h], scale, layers: &layers, backdrop: Some(&res.backdrop.view), sources: &sources },
+            &[],
+        );
         let enc = &mut *f.encoder;
         let tq = res.timer.as_ref().and_then(Timer::query);
         let mut began = false;

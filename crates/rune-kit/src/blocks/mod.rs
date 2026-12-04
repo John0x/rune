@@ -336,10 +336,10 @@ fn rich_marks() -> [Mark; 8] {
         Mark::Strike,
         Mark::Code,
         Mark::Link(String::new()),
-        Mark::Color(0),
+        Mark::PaletteColor(0),
         Mark::Highlight(0),
     ]
 }
 
-/// Notion's colors, in [`Mark::Color`] and [`Mark::Highlight`]'s order.
+/// Notion's colors, in [`Mark::PaletteColor`] and [`Mark::Highlight`]'s order.
 pub const COLORS: [&str; 9] = ["Gray", "Brown", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Red"];

@@ -73,7 +73,7 @@ impl Reader {
                 |name| {
                     let (name, background) = name.strip_suffix("_background").map_or((name, false), |n| (n, true));
                     let n = COLORS.iter().position(|c| c.eq_ignore_ascii_case(name))? as u8;
-                    Some(if background { Mark::Highlight(n) } else { Mark::Color(n) })
+                    Some(if background { Mark::Highlight(n) } else { Mark::PaletteColor(n) })
                 },
             ),
         };
@@ -83,7 +83,7 @@ impl Reader {
         }
         let closes = |m: &Mark| match tag {
             "</u>" => *m == Mark::Underline,
-            "</mark>" => matches!(m, Mark::Color(_) | Mark::Highlight(_)),
+            "</mark>" => matches!(m, Mark::PaletteColor(_) | Mark::Highlight(_)),
             _ => false,
         };
         match self.open.iter().rposition(|(m, _)| closes(m)) {
@@ -381,7 +381,7 @@ fn rank(mark: &Mark) -> u8 {
         Mark::Link(_) | Mark::Pill(_) => 0,
         Mark::Bold => 1,
         Mark::Italic => 2,
-        Mark::Color(_) => 3,
+        Mark::PaletteColor(_) => 3,
         Mark::Highlight(_) => 4,
         Mark::Underline => 5,
         Mark::Strike => 6,
@@ -401,7 +401,7 @@ fn opener(mark: &Mark, code: &str) -> String {
         Mark::Strike => "~~".into(),
         Mark::Link(_) | Mark::Pill(_) => "[".into(),
         Mark::Code => code.into(),
-        Mark::Color(n) => format!("<mark class=\"highlight-{}\">", color(n)),
+        Mark::PaletteColor(n) => format!("<mark class=\"highlight-{}\">", color(n)),
         Mark::Highlight(n) => format!("<mark class=\"highlight-{}_background\">", color(n)),
         _ => String::new(),
     }
@@ -412,7 +412,7 @@ fn closer(mark: &Mark, code: &str) -> String {
         Mark::Link(url) => format!("]({url})"),
         Mark::Pill(id) => format!("]({MENTION}{})", id.replace(' ', "%20")),
         Mark::Underline => "</u>".into(),
-        Mark::Color(_) | Mark::Highlight(_) => "</mark>".into(),
+        Mark::PaletteColor(_) | Mark::Highlight(_) => "</mark>".into(),
         mark => opener(mark, code),
     }
 }

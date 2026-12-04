@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Drag, El, Gradient, Phase, Shape, Tx, WheelEvent, col, el, row};
+use rune::{Color, Cursor, Drag, El, Phase, Shape, ShapeGradient, Tx, WheelEvent, col, el, row};
 
 use crate::TooltipRow;
 use crate::layout::{SankeyAlign, SankeyLink, SankeyOptions, sankey};
@@ -247,7 +247,11 @@ fn build(chart: SankeyChart) -> El {
         };
         let points: Vec<[f32; 2]> = bands[l].iter().map(|&p| t.apply(p)).collect();
         let (x0, x1) = (t.apply([link.x0, 0.0])[0], t.apply([link.x1, 0.0])[0]);
-        let gradient = Gradient::horizontal(x0, color(link.source).alpha(alpha), x1, color(link.target).alpha(alpha));
+        let gradient = ShapeGradient::linear(
+            [x0, 0.0],
+            [x1, 0.0],
+            [(0.0, color(link.source).alpha(alpha)), (1.0, color(link.target).alpha(alpha))],
+        );
         shape = shape.fill_gradient(points, gradient);
     }
     let node_lit = |i: usize| match hovered.map(|h| h.0) {

@@ -90,6 +90,7 @@ impl<'a> Ui<'a> {
     }
 
     /// A rect in points. `light` configures its lighting primitive; return `None` to skip it (pure decoration).
+    #[allow(clippy::too_many_arguments)] // Demo geometry reads better flattened than boxed up.
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color, border: Option<(Color, f32)>, light: impl FnOnce(Prim) -> Prim) {
         let rect = [x * sc(), y * sc(), w * sc(), h * sc()];
         self.base.push(inst(rect, r * sc(), fill, border.map(|(c, bw)| (c, bw * sc()))));
@@ -120,6 +121,7 @@ impl<'a> Ui<'a> {
         self.ts.measure(s, style, sc()).0
     }
 
+    #[allow(clippy::too_many_arguments)] // A block of copy, one call.
     fn lines(&mut self, x: f32, y: f32, lh: f32, lines: &[&str], size: f32, weight: f32, color: Color) {
         for (i, l) in lines.iter().enumerate() {
             self.text(x, y + i as f32 * lh, l, size, weight, color);
@@ -253,7 +255,7 @@ fn render_demo(ctx: &mut Ctx, demo: &mut dyn Demo, out: &Path, frames: Option<u3
     let stdin = ff.stdin.as_mut().unwrap();
     let strip_at: Vec<u32> = (0..5).map(|i| (i * n) / 5 + n / 10).collect();
     let mut strip: Vec<Vec<u8>> = Vec::new();
-    let t0 = std::time::Instant::now();
+    let t0 = rune::time::now();
     for f in 0..n {
         let t = f as f32 / FPS as f32;
         let (prims, base, text, clear, lights, mut s) = demo.frame(&mut ctx.ts, t);
@@ -299,6 +301,7 @@ fn bench(ctx: &mut Ctx, out: &Path) {
         eprintln!("no TIMESTAMP_QUERY on this adapter");
         return;
     }
+    ctx.light.set_timing(true);
     // 1280×800 pt at 2×: ~100 raised occluders (a dense chat + sidebar), 4 lights.
     let mut ts = TextSystem::default();
     let mut ui = Ui::new(&mut ts, oklch(0.17, 0.006, 265.0));
@@ -349,10 +352,10 @@ fn bench(ctx: &mut Ctx, out: &Path) {
                 ..Default::default()
             };
             ctx.light_frame(&p, &lights, s, false);
-            if let Some(tm) = ctx.light.read_timings(&ctx.device) {
-                if f >= 30 {
-                    runs.push([tm.field, tm.shadows, tm.gi, tm.raster, tm.total, 0.0]);
-                }
+            if let Some(tm) = ctx.light.read_timings(&ctx.device)
+                && f >= 30
+            {
+                runs.push([tm.field, tm.shadows, tm.gi, tm.raster, tm.total, 0.0]);
             }
         }
         // Wall clock of 120 back-to-back frames with no readback: GPU-bound, an upper bound on the whole lighting pass
@@ -375,7 +378,7 @@ fn bench(ctx: &mut Ctx, out: &Path) {
             let s = Settings { gi: gi.then(|| Gi { bounce: if *nl > 0 { 0.25 } else { 0.0 }, ..Default::default() }), ..Default::default() };
             ctx.light_frame(&p, &lights, s, false);
             ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let t0 = std::time::Instant::now();
+            let t0 = rune::time::now();
             for _ in 0..120 {
                 ctx.light_frame(&p, &lights, s, false);
             }
@@ -437,7 +440,7 @@ fn verify(ctx: &mut Ctx) {
     );
     ctx.queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    slice.map_async(wgpu::MapMode::Read, |_| {});
     ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let data = slice.get_mapped_range().unwrap().to_vec();
     let gpu = |x: u32, y: u32| {

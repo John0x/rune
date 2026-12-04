@@ -16,7 +16,8 @@
             {
               "actions": [
                 "click",
-                "focus"
+                "focus",
+                "context-menu"
               ],
               "key": "https://example.com/guide",
               "name": "the guide",
@@ -78,7 +79,6 @@
                 }
               ],
               "key": "i0",
-              "name": "Faster start",
               "position": 1,
               "role": "list-item"
             },
@@ -91,7 +91,6 @@
                 }
               ],
               "key": "i1",
-              "name": "Smaller downloads",
               "position": 2,
               "role": "list-item"
             }
@@ -105,18 +104,26 @@
             {
               "children": [
                 {
+                  "name": "1.",
+                  "role": "list-marker"
+                },
+                {
                   "key": "b0",
                   "name": "Update",
                   "role": "label"
                 }
               ],
               "key": "i0",
-              "name": "Update",
+              "listStyle": "numeric",
               "position": 1,
               "role": "list-item"
             },
             {
               "children": [
+                {
+                  "name": "2.",
+                  "role": "list-marker"
+                },
                 {
                   "key": "b0",
                   "name": "Restart",
@@ -124,7 +131,7 @@
                 }
               ],
               "key": "i1",
-              "name": "Restart",
+              "listStyle": "numeric",
               "position": 2,
               "role": "list-item"
             }

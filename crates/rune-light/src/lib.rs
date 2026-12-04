@@ -14,11 +14,16 @@
 //!
 //! Zero lights and no emitters: [`LightRenderer::render`] records nothing and returns `false`; draw the UI as usual.
 
+#![forbid(unsafe_code)]
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod abi_tests;
 pub mod cpu;
 pub mod glass;
 mod gpu;
 mod render;
 mod targets;
+mod timing;
 
 pub use glass::Glass;
 pub use glass::GlassLight;
@@ -28,6 +33,7 @@ use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv
 use targets::Targets;
 
 use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_LIGHTS: usize = 8;
 pub const FLAG_OCCLUDER: u32 = 1;
@@ -35,6 +41,8 @@ pub const FLAG_EMISSIVE: u32 = 2;
 pub const FLAG_RAISED: u32 = 4;
 /// Seen only by the GI tracer's distance field: marks where [`Scene::emission`] may glow. Never a surface.
 pub const FLAG_GI_HINT: u32 = 8;
+/// Its own pixels skip lighting and show the designed colour; it still casts, occludes and glows into the GI.
+pub const FLAG_UNLIT: u32 = 16;
 
 /// One lit primitive, in device pixels. Mirrors Rune's `Instance` rect/radii plus lighting fields.
 #[repr(C)]
@@ -53,6 +61,16 @@ pub struct Prim {
     /// albedo rgb for bounce, unused
     pub albedo: [f32; 4],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Prim>() == 96);
+    assert!(std::mem::offset_of!(Prim, rect) == 0);
+    assert!(std::mem::offset_of!(Prim, radii) == 16);
+    assert!(std::mem::offset_of!(Prim, z) == 32);
+    assert!(std::mem::offset_of!(Prim, mat) == 48);
+    assert!(std::mem::offset_of!(Prim, emit) == 64);
+    assert!(std::mem::offset_of!(Prim, albedo) == 80);
+};
 
 impl Prim {
     /// A flat surface (receives light, casts nothing).
@@ -117,6 +135,22 @@ impl Prim {
         self.set(FLAG_EMISSIVE, on)
     }
 
+    /// Draw this surface at its designed colour: no ambient, direct light, GI or specular on its own pixels (text
+    /// on it too); exposure and the air in front (shafts, bulbs) still apply. With `emissive`, a glowing element
+    /// that lights its neighbours but keeps its hue under a lamp.
+    ///
+    /// ```
+    /// use rune_light::{FLAG_EMISSIVE, FLAG_UNLIT, Prim};
+    ///
+    /// let glow = Prim::rect(16.0, 16.0, 80.0, 32.0)
+    ///     .emissive([0.06, 0.32, 1.7])
+    ///     .unlit();
+    /// assert_eq!(glow.flags() & (FLAG_EMISSIVE | FLAG_UNLIT), FLAG_EMISSIVE | FLAG_UNLIT);
+    /// ```
+    pub fn unlit(self) -> Prim {
+        self.set(FLAG_UNLIT, true)
+    }
+
     /// Turn this rect into a GI hint: the region where the extra emission texture may glow (around an electric
     /// border, say), so the cascades' sphere tracing slows down there instead of stepping over it.
     pub fn gi_hint(mut self) -> Prim {
@@ -158,6 +192,14 @@ pub struct Light {
     /// shafts, bulb glow, specular, softness
     pub extra: [f32; 4],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Light>() == 64);
+    assert!(std::mem::offset_of!(Light, pos) == 0);
+    assert!(std::mem::offset_of!(Light, color) == 16);
+    assert!(std::mem::offset_of!(Light, axis) == 32);
+    assert!(std::mem::offset_of!(Light, extra) == 48);
+};
 
 impl Light {
     pub fn point(x: f32, y: f32, z: f32) -> Light {
@@ -367,6 +409,33 @@ struct FrameU {
     ext: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Cascade {
+    n: u32,
+    count: u32,
+    merge: u32,
+    pad1: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<FrameU>() == 144);
+    assert!(std::mem::offset_of!(FrameU, sf) == 0);
+    assert!(std::mem::offset_of!(FrameU, gs) == 16);
+    assert!(std::mem::offset_of!(FrameU, ambient) == 32);
+    assert!(std::mem::offset_of!(FrameU, counts) == 48);
+    assert!(std::mem::offset_of!(FrameU, misc) == 64);
+    assert!(std::mem::offset_of!(FrameU, text) == 80);
+    assert!(std::mem::offset_of!(FrameU, gi) == 96);
+    assert!(std::mem::offset_of!(FrameU, bg) == 112);
+    assert!(std::mem::offset_of!(FrameU, ext) == 128);
+    assert!(std::mem::size_of::<Cascade>() == 16);
+    assert!(std::mem::offset_of!(Cascade, n) == 0);
+    assert!(std::mem::offset_of!(Cascade, count) == 4);
+    assert!(std::mem::offset_of!(Cascade, merge) == 8);
+    assert!(std::mem::offset_of!(Cascade, pad1) == 12);
+};
+
 pub const CASCADES: u32 = 5;
 const QUERIES: u32 = 12 + 2 * CASCADES;
 const GI_SCALE: f32 = 0.125;
@@ -377,8 +446,7 @@ pub struct LightRenderer {
     field_size: (u32, u32),
     gi_size: (u32, u32),
     frame: wgpu::Buffer,
-    prims: wgpu::Buffer,
-    prim_cap: usize,
+    prims: rune_staging::GrowBuffer,
     lights: wgpu::Buffer,
     cascade_u: Vec<wgpu::Buffer>,
     own_u: Vec<wgpu::Buffer>,
@@ -407,7 +475,14 @@ pub struct LightRenderer {
     scene_bg: BindCache<(wgpu::Buffer, Option<wgpu::TextureView>)>,
     /// Keyed on the prim buffer, base, text and fluence.
     comp_bg: BindCache<(wgpu::Buffer, [wgpu::TextureView; 3])>,
+    /// Made on the first timed frame.
     query: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    /// The device has `Features::TIMESTAMP_QUERY`.
+    timestamps: bool,
+    /// Record pass times: set by [`LightRenderer::set_timing`] or the first [`LightRenderer::read_timings`].
+    timing: AtomicBool,
+    /// Whether the last recorded frame wrote timestamps.
+    timed: bool,
     /// Whether the last timed frame ran GI; without it the GI queries aren't written.
     timed_gi: bool,
     /// Compute passes the last `render` recorded.
@@ -444,8 +519,8 @@ pub struct Inspect<'a> {
 }
 
 impl LightRenderer {
-    /// `width`×`height` device px output in `output_format`. Timestamps are recorded when the device has
-    /// `Features::TIMESTAMP_QUERY`.
+    /// `width`×`height` device px output in `output_format`. Pass times are recorded only once timing is on
+    /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, output_format: wgpu::TextureFormat) -> LightRenderer {
         use wgpu::ShaderStages as S;
         let c = S::COMPUTE;
@@ -457,8 +532,14 @@ impl LightRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let prim_cap = 256;
-        let prims = Self::prim_buffer(device, prim_cap);
+        let prims = rune_staging::GrowBuffer::new(
+            device,
+            "light prims",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            std::mem::size_of::<Prim>(),
+            256,
+            0,
+        );
         let lights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lights"),
             size: (MAX_LIGHTS * std::mem::size_of::<Light>()) as u64,
@@ -468,11 +549,12 @@ impl LightRenderer {
         let cascade_buf = |n: u32, merge: u32| {
             let b = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cascade"),
-                size: 16,
+                size: std::mem::size_of::<Cascade>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&b, 0, bytemuck::cast_slice(&[n, CASCADES, merge, 0]));
+            let c = Cascade { n, count: CASCADES, merge, pad1: 0 };
+            queue.write_buffer(&b, 0, bytemuck::bytes_of(&c));
             b
         };
         let cascade_u: Vec<wgpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();
@@ -611,26 +693,9 @@ impl LightRenderer {
         );
         let black = black.create_view(&Default::default());
 
-        let query = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("light ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts resolve"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts read"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            (qs, resolve, read)
-        });
-
         let field_size = (width.div_ceil(2), height.div_ceil(2));
         let gi_size = ((width.div_ceil(8)).div_ceil(16) * 16, (height.div_ceil(8)).div_ceil(16) * 16);
-        let t = Self::targets(device, width, height, field_size, &frame, &prims, &lights, &sampler, [&field_bgl, &shadow_bgl]);
+        let t = Self::targets(device, width, height, field_size, &frame, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
         LightRenderer {
             width,
             height,
@@ -638,7 +703,6 @@ impl LightRenderer {
             gi_size,
             frame,
             prims,
-            prim_cap,
             lights,
             cascade_u,
             own_u,
@@ -664,7 +728,10 @@ impl LightRenderer {
             t,
             scene_bg: BindCache::new(),
             comp_bg: BindCache::new(),
-            query,
+            query: None,
+            timestamps: device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            timing: AtomicBool::new(false),
+            timed: false,
             timed_gi: false,
             compute_passes: 0,
             period: queue.get_timestamp_period(),
@@ -672,46 +739,6 @@ impl LightRenderer {
             output_format,
             inspect: false,
         }
-    }
-
-    fn prim_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light prims"),
-            size: (cap * std::mem::size_of::<Prim>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// Blocking read of the last submitted frame's pass times. Call after the encoder from `render` was submitted.
-    pub fn read_timings(&self, device: &wgpu::Device) -> Option<Timings> {
-        let (_, _, read) = self.query.as_ref()?;
-        let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map timestamps"));
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let ticks: Vec<u64> = {
-            let data = slice.get_mapped_range().ok()?;
-            bytemuck::cast_slice(&data).to_vec()
-        };
-        read.unmap();
-        let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;
-        let gi_ms = |a: u32, b: u32| if self.timed_gi { ms(a, b) } else { 0.0 };
-        let (field, shadows, total) = (ms(1, 2), ms(3, 4), ms(0, self.last_query()));
-        let gi_scene = gi_ms(5, 6);
-        let mut cascades = [0.0; CASCADES as usize];
-        for (n, c) in cascades.iter_mut().enumerate() {
-            *c = gi_ms(7 + 2 * n as u32, 8 + 2 * n as u32);
-        }
-        let fluence = gi_ms(7 + 2 * CASCADES, 8 + 2 * CASCADES);
-        let gi = gi_scene + cascades.iter().sum::<f64>() + fluence;
-        // The surface and composite render passes overlap the compute work on tile GPUs, so they are reported
-        // together as the rest of the frame.
-        Some(Timings { field, shadows, gi, gi_scene, cascades, fluence, raster: (total - field - shadows - gi).max(0.0), total })
-    }
-
-    /// The frame's closing timestamp: after the GI passes, or in the first GI slot when GI didn't run.
-    fn last_query(&self) -> u32 {
-        if self.timed_gi { QUERIES - 1 } else { 5 }
     }
 
     /// The half-resolution visibility texture (2 layers × 4 lights), for debugging and the CPU reference check.

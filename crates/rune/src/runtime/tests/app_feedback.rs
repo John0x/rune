@@ -12,8 +12,8 @@ fn view(_: &Heard, _: &mut Cx<Heard>) -> El {
 
 fn runtime() -> Runtime<Heard> {
     let mut rt = Runtime::new(Heard::default(), view, (100.0, 100.0), Env { system_dark: true, scale: 1.0 });
-    rt.on_pressable_hover = Some(|s, inside, _| s.hovers.push(inside));
-    rt.on_any_press = Some(|s, _| s.log.push("any"));
+    rt.hooks.on_pressable_hover = Some(|s, inside, _| s.hovers.push(inside));
+    rt.hooks.on_any_press = Some(|s, _| s.log.push("any"));
     rt.frame(0.0);
     rt
 }

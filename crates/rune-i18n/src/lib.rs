@@ -3,7 +3,7 @@
 //! Message catalogs for Rune apps, laid out for lookups that cost an index:
 //!
 //! - **Catalogs are data generated at build time.** An app keeps its catalogs as flat JSON files,
-//!   one per locale and layer, and its build script runs [`codegen::generate`] (feature
+//!   one per locale and layer, and its build script runs `codegen::generate` (feature
 //!   `codegen`). Each locale becomes one text blob plus a span table that `include_str!` and
 //!   `include_bytes!` embed, so nothing parses, allocates or relocates at launch, and a locale
 //!   added to the folder is in the next build.
@@ -16,7 +16,8 @@
 //! - **Templates** use `{{name}}` placeholders ([`render`], [`parts`]); plurals pick the key for the
 //!   CLDR category of a count (`base.one`, `base.few`, `base.other`, ...).
 //! - **Formatting** comes from ICU4X's CLDR data, built per locale on first use: plural rules,
-//!   grouped and compact numbers, and conjunction lists.
+//!   grouped and decimal numbers, and conjunction/disjunction lists (available directly via
+//!   [`LocaleFormats`] without a catalog, or through [`I18n`]).
 //! - **Locale detection**: [`system_languages`] reads the OS's preferred languages and
 //!   [`negotiate`] matches them to the supported locales by language and likely script.
 
@@ -35,6 +36,7 @@ pub use catalog::LocaleInfo;
 pub use catalog::Messages;
 pub use catalog::PluralKey;
 pub use catalog::find;
+pub use format::LocaleFormats;
 pub use format::PluralCategory;
 pub use i18n::I18n;
 pub use locale::negotiate;

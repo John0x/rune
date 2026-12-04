@@ -1,6 +1,6 @@
 //! A filled area: under a series down to a baseline, or a band between two series.
 
-use rune::{Color, Gradient, Shape};
+use rune::{Color, Shape, ShapeGradient};
 
 use super::geometry::{clamp_y, split_at};
 use super::line::Line;
@@ -123,9 +123,9 @@ impl Area {
                 let (Some(first), Some(last)) = (part.first(), part.last()) else { continue };
                 let flat = vec![[first[0], base], [last[0], base]];
                 let (upper, lower, gradient) = if above {
-                    (part, flat, Gradient::vertical(top, fill, base, fill.alpha(0.0)))
+                    (part, flat, ShapeGradient::linear([0.0, top], [0.0, base], [(0.0, fill), (1.0, fill.alpha(0.0))]))
                 } else {
-                    (flat, part, Gradient::vertical(base, fill.alpha(0.0), bottom, fill))
+                    (flat, part, ShapeGradient::linear([0.0, base], [0.0, bottom], [(0.0, fill.alpha(0.0)), (1.0, fill)]))
                 };
                 shape = if self.gradient {
                     shape.area_gradient(upper, lower, gradient)
@@ -154,7 +154,7 @@ impl Area {
             }
             let (upper, below) = (self.curve.polyline(run, 0.25), self.curve.polyline(&below, 0.25));
             shape = if self.gradient && top < bottom {
-                let gradient = Gradient::vertical(top, fill, bottom, fill.alpha(fill.a * 0.2));
+                let gradient = ShapeGradient::linear([0.0, top], [0.0, bottom], [(0.0, fill), (1.0, fill.alpha(fill.a * 0.2))]);
                 shape.area_gradient(upper.clone(), below.clone(), gradient)
             } else {
                 shape.area(upper.clone(), below.clone(), fill)

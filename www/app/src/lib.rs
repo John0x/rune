@@ -3,6 +3,8 @@
 //! the band in view. `--html` exports the same tree as the static first frame, so the page reads
 //! before the wasm arrives and without it.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -27,6 +29,8 @@ pub const REPO: &str = "https://github.com/anomalyco/rune";
 pub const DOCS: &str = "https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md";
 /// The home page, relative to the site's host.
 pub const BRAND: &str = "/rune/";
+/// The live interactive component gallery, relative to the site's host.
+pub const COMPONENTS: &str = "/rune/components/";
 /// The commit the Cargo line pins: the one the site was built from.
 pub const REV: &str = match option_env!("RUNE_REV") {
     Some(rev) => rev,
@@ -62,7 +66,7 @@ impl State {
             images: None,
             seen: HashSet::new(),
             copied_until: None,
-            clock: (0.0, Instant::now()),
+            clock: (0.0, rune::time::now()),
             not_found: not_found(),
         }
     }
@@ -79,14 +83,11 @@ impl State {
 
 /// The 404 page is exported natively with `RUNE_WWW_PAGE=404`; the browser never runs it.
 fn not_found() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    return std::env::var("RUNE_WWW_PAGE").is_ok_and(|p| p == "404");
-    #[cfg(target_arch = "wasm32")]
-    false
+    rune::env::var("RUNE_WWW_PAGE").is_some_and(|p| p == "404")
 }
 
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
-    s.clock = (t, Instant::now());
+    s.clock = (t, rune::time::now());
     let mut changed = false;
     let mut moving = false;
     let was = s.spring.running();

@@ -1,11 +1,13 @@
 //! Parsed documents kept across commits, and growing a stream's parse from its last block.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 /// Estimated bytes of parsed documents kept beyond those on screen (see [`budget`]).
 const CACHE_BYTES: usize = 16 << 20;
 
-pub(super) type Doc = (Rc<Vec<Block>>, Rc<[Source]>, Rc<[Option<(bool, usize)>]>, Rc<[usize]>, Rc<[BlockMap]>);
+pub(super) type Doc = (Rc<Vec<Block>>, Rc<[Source]>, Rc<[Option<(TaskState, usize)>]>, Rc<[usize]>, Rc<[BlockMap]>);
 
 pub(super) type Meta = Rc<[Rc<super::memo::PreBlock>]>;
 
@@ -20,16 +22,96 @@ pub(super) struct Parsed {
     pub(super) eof_deep_tail: Option<(usize, usize)>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CacheKey {
+    pub(super) src: Rc<str>,
+    pub(super) hard_breaks: bool,
+}
+
+impl Hash for CacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
+}
+
+pub(super) trait CacheLookup {
+    fn as_key(&self) -> (&str, bool);
+}
+
+impl PartialEq for dyn CacheLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key() == other.as_key()
+    }
+}
+
+impl Eq for dyn CacheLookup + '_ {}
+
+impl Hash for dyn CacheLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
+}
+
+impl CacheLookup for CacheKey {
+    fn as_key(&self) -> (&str, bool) {
+        (&self.src, self.hard_breaks)
+    }
+}
+
+impl CacheLookup for (&str, bool) {
+    fn as_key(&self) -> (&str, bool) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn CacheLookup + 'a> for CacheKey {
+    fn borrow(&self) -> &(dyn CacheLookup + 'a) {
+        self
+    }
+}
+
+/// How many recently parsed streams a next string may extend. Two views streaming side by side
+/// (a lab's columns, GrowThenShow) alternate strings, so one remembered source would thrash both
+/// back to a whole parse on every chunk; four hold each view's last two prefixes.
+const RECENT: usize = 4;
+
 pub(super) struct Cache {
-    pub(super) docs: Budget<Rc<str>, Parsed>,
-    /// The source parsed last, which a stream's next string extends.
-    pub(super) last: Option<Rc<str>>,
+    pub(super) docs: Budget<CacheKey, Parsed>,
+    /// The sources parsed recently, newest first, which a stream's next string may extend.
+    pub(super) recent: VecDeque<CacheKey>,
 }
 
 impl Cache {
     fn new(bytes: usize) -> Self {
-        Cache { docs: Budget::new(bytes), last: None }
+        rune::register_thread_rest_hook(rest_caches);
+        Cache { docs: Budget::new(bytes), recent: VecDeque::new() }
     }
+
+    #[cfg(test)]
+    pub(super) fn peek(&self, src: &str, hard_breaks: bool) -> Option<&Parsed> {
+        self.docs.peek(&(src, hard_breaks) as &dyn CacheLookup)
+    }
+
+    fn remember(&mut self, key: CacheKey) {
+        self.recent.retain(|k| *k != key);
+        self.recent.push_front(key);
+        self.recent.truncate(RECENT);
+    }
+
+    fn rest(&mut self) {
+        self.docs.rest();
+        let docs = &self.docs;
+        self.recent.retain(|k| docs.peek(k as &dyn CacheLookup).is_some());
+    }
+}
+
+fn rest_caches() {
+    CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
+    }).ok();
+    STREAMS.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
+    }).ok();
 }
 
 thread_local! {
@@ -43,6 +125,8 @@ thread_local! {
 thread_local! {
     /// (whole documents parsed, streams parsed from their last block).
     pub(super) static PARSES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// Top-level blocks parsed across whole and incremental parses (for stream-cost tests).
+    pub(super) static REPARSED_BLOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap]) -> Option<(usize, usize)> {
@@ -214,56 +298,83 @@ pub fn parse_cached(src: &str) -> Rc<Vec<Block>> {
 }
 
 pub(super) fn doc_cached(src: &str) -> Doc {
-    doc_cached_with_meta(src).0
+    doc_cached_with_meta(src, false).0
 }
 
-pub(super) fn doc_cached_with_meta(src: &str) -> (Doc, Meta) {
-    CACHE.with_borrow_mut(|c| cached(c, src, parse_doc, false))
+pub(super) fn doc_cached_with_meta(src: &str, hard_breaks: bool) -> (Doc, Meta) {
+    CACHE.with_borrow_mut(|c| cached(c, src, parse_doc_with, false, hard_breaks))
 }
 
 /// [`doc_cached`] for a source still arriving.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn stream_cached(src: &str) -> Doc {
-    stream_cached_with_meta(src).0
+    stream_cached_with_meta(src, false).0
 }
 
-pub(super) fn stream_cached_with_meta(src: &str) -> (Doc, Meta) {
-    STREAMS.with_borrow_mut(|c| cached(c, src, parse_streaming, true))
+pub(super) fn stream_cached_with_meta(src: &str, hard_breaks: bool) -> (Doc, Meta) {
+    STREAMS.with_borrow_mut(|c| cached(c, src, parse_streaming_with, true, hard_breaks))
 }
 
-fn try_extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool) -> ParsedDoc, streaming: bool) -> Option<Parsed> {
+fn try_extend(
+    base: &Parsed,
+    base_len: usize,
+    src: &str,
+    parse: fn(&str, bool, bool) -> ParsedDoc,
+    streaming: bool,
+    hard_breaks: bool,
+) -> Option<Parsed> {
     if streaming && let Some(extended) = extend_eof_deep_tail(base, base_len, src) {
+        #[cfg(test)]
+        REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
         return Some(extended);
     }
-    extend(base, base_len, src, parse)
+    extend(base, base_len, src, parse, hard_breaks)
 }
 
-fn cached(c: &mut Cache, src: &str, parse: fn(&str, bool) -> ParsedDoc, streaming: bool) -> (Doc, Meta) {
-    if let Some(hit) = c.docs.get(src) {
+fn cached(c: &mut Cache, src: &str, parse: fn(&str, bool, bool) -> ParsedDoc, streaming: bool, hard_breaks: bool) -> (Doc, Meta) {
+    if let Some(hit) = c.docs.get(&(src, hard_breaks) as &dyn CacheLookup) {
         return (hit.doc.clone(), hit.meta.clone());
     }
-    let grown = c.last.clone().filter(|last| src.len() > last.len() && src.starts_with(&**last));
-    let parsed = grown.as_ref().and_then(|last| try_extend(c.docs.peek(&**last)?, last.len(), src, parse, streaming)).unwrap_or_else(|| {
+    // The longest recent prefix `src` grows, trying shorter ones in turn if the longest was
+    // evicted from the budget: two views streaming at once each keep their own prefix.
+    let mut candidates: Vec<CacheKey> = c.recent.iter()
+        .filter(|k| k.hard_breaks == hard_breaks && src.len() > k.src.len() && src.starts_with(&*k.src))
+        .cloned()
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.src.len().cmp(&a.src.len()));
+    let mut parsed = None;
+    for last in &candidates {
+        if let Some(base) = c.docs.peek(last)
+            && let Some(extended) = try_extend(base, last.src.len(), src, parse, streaming, hard_breaks)
+        {
+            parsed = Some(extended);
+            break;
+        }
+    }
+    let parsed = parsed.unwrap_or_else(|| {
         #[cfg(test)]
         PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
-        let (blocks, sources, tasks, cuts, starts, maps) = parse(src, true);
+        let (blocks, sources, tasks, cuts, starts, maps) = parse(src, true, hard_breaks);
+        #[cfg(test)]
+        REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
         let meta: Meta = blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
         let eof_deep_tail = detect_eof_deep_tail(src, &blocks, &maps);
         Parsed { doc: (Rc::new(blocks), sources.into(), tasks.into(), starts.into(), maps.into()), cuts: cuts.into(), meta, eof_deep_tail }
     });
-    // A stream's earlier string is dead once it grows, unless something drew it this
+    // A stream's earlier strings are dead once it grows, unless something drew one this
     // commit; left in, a long stream would fill the budget with its prefixes.
-    if let Some(last) = grown
-        && !c.docs.used_now(&*last)
-    {
-        c.docs.remove(&*last);
+    for last in &candidates {
+        if !c.docs.used_now(last) {
+            c.docs.remove(last);
+            c.recent.retain(|k| k != last);
+        }
     }
-    let key: Rc<str> = src.into();
+    let key = CacheKey { src: src.into(), hard_breaks };
     // Parsed text is about as long as its source, plus each block's bookkeeping and nested digests.
     let meta_bytes: usize = parsed.meta.iter().map(|p| p.heap_bytes()).sum();
     let bytes = 2 * src.len() + 64 * parsed.cuts.len() + meta_bytes + 128;
     c.docs.insert(key.clone(), parsed.clone(), bytes);
-    c.last = Some(key);
+    c.remember(key);
     (parsed.doc, parsed.meta)
 }
 
@@ -274,7 +385,7 @@ fn cached(c: &mut Cache, src: &str, parse: fn(&str, bool) -> ParsedDoc, streamin
 /// starts on a finished line. A reference definition (`[x]: url`) can change links anywhere,
 /// so a source that may hold one parses whole. A stream's parse may have left its last lines
 /// out, so a cut is only ever at or before `base_len`.
-fn extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool) -> ParsedDoc) -> Option<Parsed> {
+fn extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool, bool) -> ParsedDoc, hard_breaks: bool) -> Option<Parsed> {
     let i = base.cuts.iter().rposition(|c| c.at <= base_len && src[c.at..base_len].contains('\n'))?;
     let cut = base.cuts[i];
     if cut.at == 0 || cut.blocks >= base.doc.0.len() || src.contains("]:") {
@@ -283,7 +394,9 @@ fn extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool) -> Pa
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0, p.get().1 + 1)));
     let tail_src = &src[cut.at..];
-    let (tail, sources, tasks, cuts, starts, maps) = parse(tail_src, true);
+    let (tail, sources, tasks, cuts, starts, maps) = parse(tail_src, true, hard_breaks);
+    #[cfg(test)]
+    REPARSED_BLOCKS.with(|n| n.set(n.get() + tail.len()));
     let shifted_maps: Vec<BlockMap> = maps.into_iter().map(|m| m.shift_src(cut.at)).collect();
     let tail_meta: Vec<Rc<super::memo::PreBlock>> = tail.iter().enumerate().map(|(k, b)| super::memo::precompute_block(b, shifted_maps.get(k))).collect();
     let mut blocks = base.doc.0[..cut.blocks].to_vec();
@@ -306,4 +419,59 @@ fn extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool) -> Pa
         .collect();
     let eof_deep_tail = detect_eof_deep_tail(src, &blocks, &maps);
     Some(Parsed { doc: (Rc::new(blocks), sources, tasks, starts, maps), cuts, meta, eof_deep_tail })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parses() -> (usize, usize) {
+        PARSES.with(Cell::get)
+    }
+
+    fn doc(prefix: &str) -> String {
+        (0..60).map(|i| format!("{prefix} line {i} with **bold** and `code`.\n\n")).collect()
+    }
+
+    /// Two streams growing in turn each extend their own last block instead of making the other
+    /// one parse whole: a recent ring of four holds both views' prefixes.
+    #[test]
+    fn two_concurrent_streams_each_keep_extending_their_own_parse() {
+        let (a, b) = (doc("alpha"), doc("beta"));
+        let before = parses();
+        let step = 40;
+        let mut at = 0;
+        while at < a.len().max(b.len()) {
+            at = (at + step).min(a.len().max(b.len()));
+            let ea = at.min(a.len());
+            let eb = at.min(b.len());
+            let (ap, _) = stream_cached_with_meta(&a[..ea], false);
+            let (bp, _) = stream_cached_with_meta(&b[..eb], false);
+            if at >= a.len() {
+                assert_eq!(*ap.0, super::super::parser::parse_doc(&a, true).0, "alpha matches its whole parse");
+            }
+            if at >= b.len() {
+                assert_eq!(*bp.0, super::super::parser::parse_doc(&b, true).0, "beta matches its whole parse");
+            }
+        }
+        let (whole, tail) = (parses().0 - before.0, parses().1 - before.1);
+        assert!(whole <= 4, "a few strings parse whole, not one per chunk: {whole} of 90");
+        assert!(tail > 40, "both streams extend their own parse: {tail} tail parses");
+        STREAMS.with_borrow(|c| {
+            assert!((2..=4).contains(&c.recent.len()), "both streams keep a live prefix");
+            assert!(c.recent[0].src.len() >= c.recent[1].src.len());
+        });
+    }
+
+    #[test]
+    fn the_recent_ring_keeps_only_the_newest_four_sources() {
+        for i in 0..7 {
+            stream_cached_with_meta(&format!("document {i}\n\n- item"), false);
+        }
+        STREAMS.with_borrow(|c| {
+            assert_eq!(c.recent.len(), 4);
+            assert_eq!(&*c.recent[0].src, "document 6\n\n- item");
+            assert_eq!(&*c.recent[3].src, "document 3\n\n- item");
+        });
+    }
 }

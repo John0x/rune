@@ -63,11 +63,11 @@ impl<'a> B<'a> {
                 u.vp = [W * S, H * S, 0.0, 0.0];
                 let i = self.ui.len();
                 self.ui.push(u);
-                if let Some(Op::Ui(r)) = self.ops.last_mut() {
-                    if r.end == i {
-                        r.end = i + 1;
-                        return;
-                    }
+                if let Some(Op::Ui(r)) = self.ops.last_mut()
+                    && r.end == i
+                {
+                    r.end = i + 1;
+                    return;
                 }
                 self.ops.push(Op::Ui(i..i + 1));
             }
@@ -131,7 +131,8 @@ impl<'a> B<'a> {
         self.fx_with(l, FxSlot::default());
     }
     fn fx_with(&mut self, l: FxLayer, slot: FxSlot) {
-        let l = l.at(if l.time == 0.0 { self.t } else { l.time }).reduced(self.reduced);
+        let t = if l.time == 0.0 { self.t } else { l.time };
+        let l = l.at(t).reduced(self.reduced);
         self.ops.push(Op::Fx(self.layers.len()));
         self.layers.push(l);
         self.slots.push(slot);
@@ -302,9 +303,8 @@ impl Ctx {
             sources.push(v);
         }
         let frame = FxFrame { viewport: [self.w, self.h], scale: S, layers: &layers, backdrop: Some(&self.backdrop_view), sources: &sources };
-        self.fx.prepare_with_slots(&self.device, &self.queue, &frame, &slots);
-
         let mut enc = self.device.create_command_encoder(&Default::default());
+        self.fx.prepare_with_encoder(&self.device, &self.queue, &mut enc, &frame, &slots);
         if !mask.is_empty() {
             {
                 let mut p = pass(&mut enc, &self.pyramid.levels[0], Some(wgpu::Color::TRANSPARENT), None);
@@ -312,11 +312,11 @@ impl Ctx {
             }
             self.fx.build_mips(&self.device, &mut enc, &self.pyramid);
         }
-        if let Some(s) = &self.src {
-            if !src.is_empty() {
-                let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
-                self.ui.draw(&mut p, src_r.clone());
-            }
+        if let Some(s) = &self.src
+            && !src.is_empty()
+        {
+            let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
+            self.ui.draw(&mut p, src_r.clone());
         }
         {
             let _ = pass(&mut enc, &self.scene_view, Some(wgpu::Color::BLACK), None);
@@ -510,7 +510,7 @@ fn timings() -> String {
             enc.copy_buffer_to_buffer(&qbuf, 0, &rbuf, 0, 128);
             ctx.queue.submit([enc.finish()]);
             let sl = rbuf.slice(..128);
-            sl.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            sl.map_async(wgpu::MapMode::Read, |_| {});
             ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             {
                 let d = sl.get_mapped_range().unwrap();
