@@ -86,6 +86,12 @@ impl InputClick {
         }
     }
 
+    /// Holds the press on this text field without starting a text-selection drag (used by pill drag).
+    pub(super) fn hold_without_selection(&mut self) {
+        self.presses.clear();
+        self.capture = Capture::Held { dragging: None };
+    }
+
     /// The press released: whether it was an input-selection press.
     pub(in crate::runtime) fn end_press(&mut self) -> bool {
         matches!(std::mem::take(&mut self.capture), Capture::Held { .. })
@@ -322,7 +328,7 @@ impl RuntimeCore {
         if input_link {
             return true;
         }
-        inp.on_pill_press.is_some()
+        (inp.on_pill_press.is_some() || inp.pill_draggable.is_some())
             && !self.tree.nodes[i].a11y.disabled
             && !self.kbd.held_mods.shift
             && (self.edit.input_click.dragging_path().is_none()
@@ -335,6 +341,9 @@ impl RuntimeCore {
     /// `direct` when the press landed directly on `ji` rather than an outer `role="textbox"` wrapper.
     pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool) {
         let shift = self.kbd.held_mods.shift;
+        if !shift && direct && self.try_pill_drag_down(ji, (x, y), down_at) {
+            return;
+        }
         let clicks = self.queue_input_focus_step(ji, (x, y), direct, false);
         let link = link.filter(|_| !shift && clicks == 1);
         self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false);
@@ -375,7 +384,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
+    pub(super) fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
         // Its text drew scaled or rotated with its box: `down_drag` maps the press back to the
         // rest layout.
         let jn = &self.tree.nodes[ji];

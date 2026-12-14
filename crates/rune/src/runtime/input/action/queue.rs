@@ -76,6 +76,9 @@ impl RuntimeCore {
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
             | Action::LinkHover(p, ..)
+            | Action::PillClick(p, ..)
+            | Action::PillMove(p, ..)
+            | Action::PillHover(p, ..)
             | Action::SecondaryPress(p, _)
             | Action::Drag(p, ..)
             | Action::DragRepeat(p, ..)
@@ -147,6 +150,9 @@ impl Action {
             | Action::Link(..)
             | Action::LinkSecondary(..)
             | Action::LinkHover(..)
+            | Action::PillClick(..)
+            | Action::PillMove(..)
+            | Action::PillHover(..)
             | Action::SecondaryPress(..)
             | Action::SecondaryRepost { .. }
             | Action::Drag(..)
@@ -259,6 +265,9 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
         Action::LinkHover(..) => "on_link_hover",
+        Action::PillClick(..) => "on_pill_press",
+        Action::PillMove(..) => "draggable_pills",
+        Action::PillHover(..) => "on_pill_hover",
         Action::SecondaryPress(..) => "on_secondary_press",
         Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
         Action::DragStart(_) => "on_drag_start",
@@ -283,7 +292,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
 pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
         Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
-        | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
+        | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::PillClick(path, ..) | Action::PillMove(path, ..) | Action::PillHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
         | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) => Some(path),
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
@@ -325,6 +334,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::PointerMove(..) | Action::PointerLockMotion(..) | Action::Hover(_) | Action::HoverChange(..)
         | Action::SelectionChange(..) | Action::Press(..) | Action::PressableHover(_) | Action::DoublePress(..) | Action::MiddlePress(..)
         | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
+        | Action::PillClick(..) | Action::PillMove(..) | Action::PillHover(..)
         | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
         | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_)
         | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) => "a handler",

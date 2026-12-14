@@ -211,12 +211,16 @@ impl RuntimeCore {
                 d.rect[1] += glide[1];
             }
         }
+        let dragged_pill = self.pill_drag_dimmed_range(&n.path);
         for d in &self.paint.deco_scratch {
-            let alpha = if d.ring.is_some() {
+            let mut alpha = if d.ring.is_some() {
                 reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, self.scene.store().node_time(n.id)))
             } else {
                 1.0
             };
+            if dragged_pill.is_some_and(|(s, e)| (d.byte as usize) >= s && (d.byte as usize) < e) {
+                alpha *= 0.35;
+            }
             let c = premul(d.color, o * alpha, srgb);
             let mut inst = rect_inst(d.rect, c, d.radius, clip, fade);
             if let Some(corners) = d.corners {
@@ -323,10 +327,15 @@ impl RuntimeCore {
                     if let Some(at) = next {
                         inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
                     }
+                    let dim = if dragged_pill == Some((pill.start as usize, pill.end as usize)) {
+                        0.35
+                    } else {
+                        1.0
+                    };
                     self.instances.push(Instance {
                         rect,
                         radii: [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4],
-                        fill: [0.0, 0.0, 0.0, o],
+                        fill: [0.0, 0.0, 0.0, o * dim],
                         border: [0.0; 4],
                         params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
                         uv: image.rect.map(|v| v as f32),

@@ -424,7 +424,7 @@ impl RuntimeCore {
 
     /// Swaps in `prepared`'s standalone tree & scene, paints it translated to `origin` into
     /// `self.instances`, and restores the live window state untouched.
-    fn paint_prepared_drag_preview(&mut self, prepared: &mut PreparedDragPreview, origin: [f32; 2], s: f32) {
+    pub(in crate::runtime) fn paint_prepared_drag_preview(&mut self, prepared: &mut PreparedDragPreview, origin: [f32; 2], s: f32) {
         let n_nodes = prepared.nodes.len();
         let root_inh = self.root_inh();
         let saved_nodes = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut prepared.nodes));

@@ -41,6 +41,10 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// In-field drag-to-reorder state for `El::draggable_pills`.
+    pub(in crate::runtime) pill_drag: super::pill_drag::PillDrag,
+    /// Hover transition state for `El::on_pill_hover`.
+    pub(in crate::runtime) pill_hover: super::pill_drag::PillHoverState,
     /// Native touch selection handle drag state (`touch_ui`).
     pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
     /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
@@ -125,6 +129,8 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            pill_drag: Default::default(),
+            pill_hover: Default::default(),
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),

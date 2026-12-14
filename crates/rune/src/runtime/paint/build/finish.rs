@@ -479,6 +479,7 @@ impl RuntimeCore {
         self.frame.queue.observe_since(queued);
         self.update_help();
         self.paint_app_drag_preview();
+        self.paint_pill_drag_preview();
         self.paint.layer_scratch = layers;
         self.tree.built = true;
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);

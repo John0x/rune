@@ -35,6 +35,11 @@ impl RuntimeCore {
     }
 
     fn cancel_drag_with(&mut self, escaped: bool) -> bool {
+        if self.cancel_pill_drag() {
+            self.edit.clear_input_click();
+            self.drop_press();
+            return true;
+        }
         if self.cancel_app_drag_with(escaped) { return true; }
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
@@ -111,6 +116,7 @@ impl RuntimeCore {
     /// or stopped dragging ends with a cancelled `Phase::Up`; one that stayed live refreshes
     /// its fallback handler from the new view.
     pub(in crate::runtime) fn sync_held_drag(&mut self) {
+        self.sync_pill_drag_node();
         self.sync_held_edge_drag();
         let Some((path, button)) = self.pointer.press.held()
             .filter(|h| h.drag_handler.is_some())

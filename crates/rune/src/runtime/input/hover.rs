@@ -428,6 +428,7 @@ impl RuntimeCore {
     /// Updates `El::on_link_hover` state against the current hovered link and queues
     /// `Action::LinkHover` only on transitions.
     pub(in crate::runtime) fn refresh_link_hover(&mut self, held: bool) {
+        self.refresh_pill_hover(held);
         if !self.tree.has_link_hover && self.pointer.link_hover.is_none() {
             return;
         }
@@ -494,6 +495,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn hover_pruned(&mut self, n: &Node) {
+        self.prune_pill_hover(n);
         if self.pointer.prune_hover(n) {
             let queued = self.frame.queue.len();
             self.frame.queue.push(Action::HoverChange(n.path.clone(), false));

@@ -317,6 +317,7 @@ impl RuntimeCore {
         self.select_step(selectable::phase::Event::Release);
         let input_following = self.edit.input_click.dragging_path().is_some();
         let input_capture = self.edit.input_click.end_press();
+        let _ = self.finish_pill_drag_up(x, y);
         self.pointer.end_press_repeat();
         let now = self.now_clock();
         let interval = self.double_click_interval;

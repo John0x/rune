@@ -10,6 +10,7 @@ pub(crate) mod image_menu;
 mod link_decos;
 pub(crate) mod link_menu;
 pub(super) mod links;
+pub(super) mod pill_drag;
 pub(crate) mod positioned;
 pub(super) mod select_all;
 pub(crate) mod selectable;
@@ -19,6 +20,8 @@ pub(super) mod visibility;
 
 #[cfg(test)]
 mod conceal_tests;
+#[cfg(test)]
+mod pill_drag_tests;
 #[cfg(test)]
 mod replace_tests;
 #[cfg(test)]

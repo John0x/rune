@@ -223,6 +223,10 @@ pub(crate) type PillStyleFn = Rc<dyn Fn(&str) -> PillStyle>;
 pub(crate) type PillCopyTextFn = Rc<dyn Fn(&str) -> Option<String>>;
 pub(crate) type PillPressFn = Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx) -> bool>;
 pub(crate) type PillSecondaryFn = PillPressFn;
+/// Whether a pill id can be dragged to reorder within its `text_input`; see [`El::draggable_pills`].
+pub(crate) type PillDragFn = Rc<dyn Fn(&str) -> bool>;
+/// Hover transition on a pill inside a `text_input`; see [`El::on_pill_hover`].
+pub(crate) type PillHoverFn = LinkHoverFn;
 
 /// How one [`Mark::Pill`](crate::Mark::Pill) chip looks: any part left unset falls back to
 /// [`El::pill_colors`] and [`El::pill_icon`], then the field's defaults. Build one with

@@ -68,6 +68,9 @@ impl RuntimeCore {
         if let Some(held) = self.pointer.press.held_mut() {
             held.moved |= past_slop;
         }
+        if drag_move && self.step_pill_drag_move(x, y) {
+            return;
+        }
         self.selection_drag(x, y);
         self.edge_scroll_moved(x, y);
         if drag_move {
@@ -131,6 +134,7 @@ impl RuntimeCore {
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
             || crate::app_drag::is_globally_active()
+            || self.edit.pill_drag.is_dragging()
             || self.interaction_changes()
             || self.help_changes()
     }
@@ -170,6 +174,7 @@ impl RuntimeCore {
             || self.dragging_files()
             || !self.pointer.app_drag.is_idle()
             || self.pointer.app_drag.has_hover()
+            || self.edit.pill_drag.is_active()
             || self.scroll.drag_edge.running()
     }
 
@@ -235,6 +240,7 @@ impl RuntimeCore {
     pub fn cursor(&self) -> crate::el::Cursor {
         let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else { return crate::el::Cursor::Default };
         if let Some(pan) = self.autoscroll_cursor() { return pan; }
+        if let Some(c) = self.pill_drag_cursor() { return c; }
         // An element on its way out has no cursor: `Cursor::Hidden` ends when it's removed.
         // Selectable text and hoverable hit targets keep their own cursor inside a pressable or
         // draggable ancestor.

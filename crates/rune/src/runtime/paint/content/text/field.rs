@@ -185,6 +185,18 @@ impl RuntimeCore {
                 }
             }
         }
+        if !departing && let Some((drop_byte, drop_aff)) = self.pill_drag_drop_caret(&n.path) {
+            let bb = flow.caret(e.display_index(drop_byte).min(spec.content.len()), drop_aff, 2.0 * s);
+            let (cx, cy) = (origin[0] + bb.x0 as f32 * tk, origin[1] + bb.y0 as f32 * tk);
+            let ch = (if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s }) * tk;
+            let (caret_x, caret_w) = if (tk - 1.0).abs() <= 1e-5 {
+                let gx = if gliding { pixel_snap::text_glide(r[0]) } else { 0.0 };
+                ((cx - gx).round() + gx, (2.0 * s).round().max(2.0))
+            } else {
+                (cx, (2.0 * s * tk).max(2.0))
+            };
+            leaf.caret = Some([caret_x, cy, caret_w, ch]);
+        }
         // Misspelled words (`El::spellcheck`), but the one the caret is typing.
         if inp.spellcheck && !e.is_secure() && !read_only && e.preedit().is_none() && !departing {
             // Windows, Linux and the web check word by word, so the paragraphs shown are
@@ -322,11 +334,14 @@ impl RuntimeCore {
                 return;
             };
             match &n.input {
-                Some(inp) => (
-                    if inp.caret_inked { inp.caret } else { color },
-                    crate::runtime::selection::blink::CaretFingerprint::for_input(n.id, &inp.edit),
-                    inp.caret_blink && !inp.edit.is_composing(),
-                ),
+                Some(inp) => {
+                    let drop_bar = self.pill_drag_drop_caret(&n.path).is_some();
+                    (
+                        if inp.caret_inked { inp.caret } else { color },
+                        crate::runtime::selection::blink::CaretFingerprint::for_input(n.id, &inp.edit),
+                        inp.caret_blink && !inp.edit.is_composing() && !drop_bar,
+                    )
+                }
                 None => {
                     let (byte, aff) = self.caret_browse_collapsed_on(i).unwrap_or((0, parley::Affinity::Downstream));
                     (

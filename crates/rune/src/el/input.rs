@@ -235,6 +235,8 @@ pub struct InputSpec {
     pub(crate) pill_copy_text: Option<PillCopyTextFn>,
     pub(crate) on_pill_press: Option<PillPressFn>,
     pub(crate) on_pill_secondary: Option<PillSecondaryFn>,
+    pub(crate) pill_draggable: Option<PillDragFn>,
+    pub(crate) on_pill_hover: Option<PillHoverFn>,
     pub(crate) access: Option<EditFn>,
     pub(crate) submit: Option<PressFn>,
     pub(crate) key: Option<InputKeyFn>,
@@ -348,6 +350,8 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         pill_copy_text: None,
         on_pill_press: None,
         on_pill_secondary: None,
+        pill_draggable: None,
+        on_pill_hover: None,
         access: None,
         submit: None,
         key: None,
@@ -671,6 +675,36 @@ impl El {
     ) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.on_pill_press = Some(Rc::new(move |s, id, press, tx| f(downcast::<S>(s), id, press, tx)));
+        }
+        self
+    }
+    /// Allow dragging matching [`Mark::Pill`](crate::Mark::Pill) chips inside this [`text_input`]
+    /// to another byte position within the same field.
+    ///
+    /// A press that releases within the drag threshold still fires [`El::on_pill_press`] (or
+    /// places the caret when `on_pill_press` is absent or returns `false`). Dragging past the
+    /// threshold dims the source pill, floats a ghost preview under the pointer, shows a live
+    /// drop-caret bar at the hovered byte offset, and calls [`TextEdit::move_pill`](crate::TextEdit::move_pill)
+    /// on drop as a single undo step.
+    pub fn draggable_pills(mut self, f: impl Fn(&str) -> bool + 'static) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.pill_draggable = Some(Rc::new(f));
+        }
+        self
+    }
+    /// Hover transitions over [`Mark::Pill`](crate::Mark::Pill) chips inside this [`text_input`].
+    ///
+    /// Fires only on transitions: `Some(id)` with the hovered pill's window-space rect
+    /// `[left, top, width, height]` on enter or moving to another pill, and `None` on leave,
+    /// unmount, touch input, or when a pill drag begins.
+    pub fn on_pill_hover<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, Option<[f32; 4]>, &mut Tx) + 'static,
+    ) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.on_pill_hover = Some(LinkHoverFn(Rc::new(move |s, id, rect, tx| {
+                f(downcast::<S>(s), id, rect, tx)
+            })));
         }
         self
     }

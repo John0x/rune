@@ -8,8 +8,12 @@ impl TextEdit {
         let t = &self.text;
         self.marks.iter().filter_map(move |m| {
             let id = m.mark.pill_id()?;
-            (m.start < m.end && m.end <= t.len() && t.is_char_boundary(m.start) && t.is_char_boundary(m.end) && !t.as_bytes()[m.start..m.end].contains(&b'\n'))
-                .then(|| (m.range(), id))
+            (m.start < m.end
+                && m.end <= t.len()
+                && t.is_char_boundary(m.start)
+                && t.is_char_boundary(m.end)
+                && !t.as_bytes()[m.start..m.end].contains(&b'\n'))
+            .then(|| (m.range(), id))
         })
     }
 
@@ -25,7 +29,16 @@ impl TextEdit {
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
-        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
+        let label: String = label
+            .chars()
+            .map(|c| {
+                if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
         if self.secure || label.is_empty() {
             return;
         }
@@ -40,23 +53,140 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.
-        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
+        self.marks.push(MarkRange {
+            start: a,
+            end: a + label.len(),
+            mark: Mark::Pill(id.into()),
+        });
         self.normalize_marks();
         self.record_change_with_shifts(
             before,
             EditKind::Other,
-            &[crate::display_map::TransformShift { at: a, del: b - a, ins: label.len() }],
+            &[crate::display_map::TransformShift {
+                at: a,
+                del: b - a,
+                ins: label.len(),
+            }],
         );
+    }
+
+    /// Move an existing [`Mark::Pill`] covering byte range `from` to byte offset `to` as a single
+    /// undo step, returning its new byte range (or `None` if `from` is not a pill, `to` lands on
+    /// the same position, the field is secure, or the target line is a code block).
+    ///
+    /// Adjacent ASCII spaces are tidied on removal and insertion so dragging a chip out of a
+    /// sentence neither leaves double spaces nor glues it to neighbouring words.
+    pub fn move_pill(&mut self, from: Range<usize>, to: usize) -> Option<Range<usize>> {
+        if self.secure {
+            return None;
+        }
+        self.sync_invariants();
+        let id = self
+            .pills()
+            .find_map(|(r, id)| (r == from).then(|| id.to_owned()))?;
+        let label = self.text[from.clone()].to_owned();
+        let mut to = Self::clamp_char_boundary(&self.text, to);
+        if let Some((s, e)) = self.pill_around(to) {
+            to = if to - s < e - to { s } else { e };
+        }
+        if self.blocks.get(self.line_of_byte(to)) == Some(&Block::Code) {
+            return None;
+        }
+        let has_other_pill = |byte: usize| {
+            self.pills()
+                .any(|(r, _)| r != from && byte >= r.start && byte < r.end)
+        };
+        let space_before = from.start > 0
+            && self.text.as_bytes()[from.start - 1] == b' '
+            && !has_other_pill(from.start - 1);
+        let space_after =
+            self.text.as_bytes().get(from.end) == Some(&b' ') && !has_other_pill(from.end);
+        if (to >= from.start && to <= from.end)
+            || (space_before && to + 1 == from.start)
+            || (space_after && to == from.end + 1)
+        {
+            return None;
+        }
+        let at_line_start = from.start == 0 || self.text.as_bytes()[from.start - 1] == b'\n';
+        let at_line_end = from.end == self.text.len() || self.text.as_bytes()[from.end] == b'\n';
+        let (del_start, del_end) =
+            if (space_before && space_after) || (at_line_start && space_after) {
+                (from.start, from.end + 1)
+            } else if at_line_end && space_before {
+                (from.start - 1, from.end)
+            } else {
+                (from.start, from.end)
+            };
+        let dest = if to >= del_end {
+            to - (del_end - del_start)
+        } else if to > del_start {
+            del_start
+        } else {
+            to
+        };
+        self.clear_extra_carets();
+        self.break_history_group();
+        let before = self.snapshot();
+        self.typing = Typing::Inherited;
+        self.apply_text_and_attr_replace((del_start, del_end), "", &[], None, false);
+        let need_lead = self.text[..dest]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | '{'));
+        let need_trail = self.text[dest..].chars().next().is_some_and(|c| {
+            !c.is_whitespace() && !matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?')
+        });
+        let mut inserted =
+            String::with_capacity(label.len() + usize::from(need_lead) + usize::from(need_trail));
+        if need_lead {
+            inserted.push(' ');
+        }
+        let pill_start = dest + inserted.len();
+        inserted.push_str(&label);
+        let pill_end = dest + inserted.len();
+        if need_trail {
+            inserted.push(' ');
+        }
+        self.apply_text_and_attr_replace((dest, dest), &inserted, &[], None, false);
+        self.marks.push(MarkRange {
+            start: pill_start,
+            end: pill_end,
+            mark: Mark::Pill(id),
+        });
+        self.normalize_marks();
+        self.anchor = pill_end;
+        self.focus = pill_end;
+        self.record_change_with_shifts(
+            before,
+            EditKind::Other,
+            &[
+                crate::display_map::TransformShift {
+                    at: del_start,
+                    del: del_end - del_start,
+                    ins: 0,
+                },
+                crate::display_map::TransformShift {
+                    at: dest,
+                    del: 0,
+                    ins: inserted.len(),
+                },
+            ],
+        );
+        Some(pill_start..pill_end)
     }
 
     /// The pill strictly containing byte `i` (`start < i < end`).
     pub(crate) fn pill_around(&self, i: usize) -> Option<(usize, usize)> {
-        self.marks.iter().find(|m| m.mark.is_pill() && m.start < i && i < m.end).map(|m| (m.start, m.end))
+        self.marks
+            .iter()
+            .find(|m| m.mark.is_pill() && m.start < i && i < m.end)
+            .map(|m| (m.start, m.end))
     }
 
     /// `i` moved out of any pill it lands inside, to its end when `forward`, else its start.
     pub(crate) fn out_of_pill(&self, i: usize, forward: bool) -> usize {
-        self.pill_around(i).map_or(i, |(s, e)| if forward { e } else { s })
+        self.pill_around(i)
+            .map_or(i, |(s, e)| if forward { e } else { s })
     }
 
     /// `a..b` grown to cover any pill either end cuts into; an empty range inside one moves
@@ -78,7 +208,11 @@ impl TextEdit {
         }
         if self.anchor == self.focus {
             if let Some((s, e)) = self.pill_around(self.focus) {
-                let to = if self.focus - s < e - self.focus { s } else { e };
+                let to = if self.focus - s < e - self.focus {
+                    s
+                } else {
+                    e
+                };
                 (self.anchor, self.focus) = (to, to);
             }
         } else {

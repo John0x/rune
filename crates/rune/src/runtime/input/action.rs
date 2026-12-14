@@ -50,6 +50,13 @@ pub(in crate::runtime) enum Action {
     /// `El::on_link_hover`: the text, hovered link id (or `None` on leave), hit line box
     /// `[left, top, width, height]` in window points, and whether any mouse button was held.
     LinkHover(String, Option<String>, Option<[f32; 4]>, bool),
+    /// Click on a draggable pill that released within drag slop (`El::draggable_pills`).
+    PillClick(String, String, f32, f32),
+    /// Drop of a dragged pill inside its `text_input` (`El::draggable_pills`).
+    PillMove(String, std::ops::Range<usize>, usize),
+    /// `El::on_pill_hover`: field path, hovered pill id (or `None` on leave), hit box in window
+    /// points, and whether any mouse button was held.
+    PillHover(String, Option<String>, Option<[f32; 4]>, bool),
     SecondaryPress(String, PointerEvent),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
@@ -377,6 +384,16 @@ impl RuntimeCore {
             Action::LinkHover(path, url, rect, pressing) => {
                 one.pressing = pressing;
                 self.dispatch_link_hover(app, &path, url.as_deref(), rect, one)
+            }
+            Action::PillClick(path, pill_id, x, y) => {
+                self.dispatch_pill_click(app, &path, &pill_id, x, y, one)
+            }
+            Action::PillMove(path, from, to) => {
+                self.dispatch_pill_move(app, &path, from, to, one)
+            }
+            Action::PillHover(path, id, rect, pressing) => {
+                one.pressing = pressing;
+                self.dispatch_pill_hover(app, &path, id.as_deref(), rect, one)
             }
             Action::SecondaryPress(path, point) => {
                 let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else { return false };

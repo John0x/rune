@@ -394,7 +394,7 @@ impl RuntimeCore {
 
     /// Index of the first `(start, end)` byte span on node `i` whose `range_boxes(..., false)`
     /// line box (shifted left by `scroll_x` window points) contains window point `(x, y)`.
-    fn span_at(
+    pub(super) fn span_at(
         &self,
         i: usize,
         x: f32,
